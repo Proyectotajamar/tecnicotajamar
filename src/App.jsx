@@ -9,7 +9,7 @@ import {
 } from 'lucide-react';
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
-import { getFirestore, collection, doc, onSnapshot, setDoc, updateDoc, deleteDoc, writeBatch } from 'firebase/firestore';
+import { initializeFirestore, collection, doc, onSnapshot, setDoc, updateDoc, deleteDoc, writeBatch } from 'firebase/firestore';
 import { jsPDF } from 'jspdf';
 
 // --- 1. CONFIGURACIÓN FIREBASE ---
@@ -26,7 +26,10 @@ const firebaseConfig = {
 // Inicializamos la app con el objeto que tiene tus datos
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
-const db = getFirestore(app);
+// Forzamos Long Polling para evitar bloqueos de red (Tracking Prevention) que cuelgan los writes
+const db = initializeFirestore(app, { 
+  experimentalForceLongPolling: true 
+});
 
 // Para tu ID de aplicación personalizada
 const appId = import.meta.env.VITE_APP_ID || 'default-app-id';
@@ -142,11 +145,12 @@ const generateMapHTML = (tasks, drawRoute = false, movilesList = ['MÓVIL 1', 'M
     <!DOCTYPE html>
     <html>
     <head>
-      <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-      <link rel="stylesheet" href="https://unpkg.com/@geoman-io/leaflet-geoman-free@latest/dist/leaflet-geoman.css" />
-      <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-      <script src="https://unpkg.com/@geoman-io/leaflet-geoman-free@latest/dist/leaflet-geoman.min.js"></script>
-      <script src="https://unpkg.com/@turf/turf@6/turf.min.js"></script>
+      <base href="${window.location.origin}/" />
+      <link rel="stylesheet" href="/lib/leaflet/leaflet.css" />
+      <link rel="stylesheet" href="/lib/geoman/leaflet-geoman.css" />
+      <script src="/lib/leaflet/leaflet.js"></script>
+      <script src="/lib/geoman/leaflet-geoman.min.js"></script>
+      <script src="/lib/turf/turf.min.js"></script>
       <style>
         body { margin: 0; padding: 0; background: #f8fafc; }
         #map { width: 100vw; height: 100vh; }
@@ -418,10 +422,10 @@ function AdminDashboard({ tasks, onUpdateTask, syncStatus, onLogout, isTimeTrack
       generateRealPDF();
     } else {
       const script = document.createElement('script');
-      script.src = 'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js';
+      script.src = '/lib/jspdf/jspdf.umd.min.js';
       script.onload = () => {
         const scriptTable = document.createElement('script');
-        scriptTable.src = 'https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.31/jspdf.plugin.autotable.min.js';
+        scriptTable.src = '/lib/jspdf/jspdf.plugin.autotable.min.js';
         scriptTable.onload = () => { generateRealPDF(); };
         document.body.appendChild(scriptTable);
       };
@@ -435,6 +439,8 @@ function AdminDashboard({ tasks, onUpdateTask, syncStatus, onLogout, isTimeTrack
     setIsImporting(true);
 
     try {
+      const allTasksToImport = [];
+
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
         const text = await file.text();
@@ -470,8 +476,6 @@ function AdminDashboard({ tasks, onUpdateTask, syncStatus, onLogout, isTimeTrack
 
         const rowRegex = new RegExp(`${separador}(?=(?:(?:[^"]*"){2})*[^"]*$)`);
 
-        // Acumular todas las tareas válidas del CSV en memoria
-        const tasksToImport = [];
         for (let j = 1; j < lines.length; j++) {
           if (!lines[j].trim()) continue;
           const values = lines[j].split(rowRegex).map(v => v.replace(/^"|"$/g, '').trim());
@@ -494,7 +498,7 @@ function AdminDashboard({ tasks, onUpdateTask, syncStatus, onLogout, isTimeTrack
           const latParsed = parseFloat(latStr);
           const lngParsed = parseFloat(lngStr);
 
-          tasksToImport.push({
+          allTasksToImport.push({
             id: values[idx.id],
             nroCliente: values[idx.nroCliente] || '',
             tipo: tipoFormateado,
@@ -514,28 +518,24 @@ function AdminDashboard({ tasks, onUpdateTask, syncStatus, onLogout, isTimeTrack
             movil: (idx.movil_elegido !== -1 && values[idx.movil_elegido]) ? values[idx.movil_elegido] : 'SIN ASIGNAR'
           });
         }
-
-        // Preparar commits en paralelo (sin bloquear el overlay)
-        const BATCH_SIZE = 400;
-        const commitPromises = [];
-        for (let k = 0; k < tasksToImport.length; k += BATCH_SIZE) {
-          const chunk = tasksToImport.slice(k, k + BATCH_SIZE);
-          const batch = writeBatch(db);
-          chunk.forEach(task => {
-            batch.set(doc(db, 'artifacts', appId, 'public', 'data', 'tareas', task.id), task);
-          });
-          commitPromises.push(batch.commit());
-        }
-        // Cerrar overlay inmediatamente — datos aparecen via onSnapshot
-        setIsImporting(false);
-        if (fileInputRef.current) fileInputRef.current.value = '';
-        // Esperar commits en segundo plano
-        Promise.all(commitPromises).catch(err => console.error('Error batch import:', err));
-        return; // salir del try sin pasar por finally
       }
+
+      // Procesar todos los batches y ESPERAR a que terminen
+      const BATCH_SIZE = 400;
+      for (let k = 0; k < allTasksToImport.length; k += BATCH_SIZE) {
+        const chunk = allTasksToImport.slice(k, k + BATCH_SIZE);
+        const batch = writeBatch(db);
+        chunk.forEach(task => {
+          batch.set(doc(db, 'artifacts', appId, 'public', 'data', 'tareas', task.id), task);
+        });
+        await batch.commit();
+      }
+
+      console.log(`Importación finalizada con éxito: ${allTasksToImport.length} tareas.`);
     } catch (err) {
       console.error("Error importando:", err);
-      alert("Hubo un error procesando el archivo CSV.");
+      alert(`Hubo un error al procesar el archivo CSV.\nDetalles: ${err.message || err}`);
+    } finally {
       setIsImporting(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
@@ -549,26 +549,24 @@ function AdminDashboard({ tasks, onUpdateTask, syncStatus, onLogout, isTimeTrack
         ? tasks
         : tasks.filter(t => t.tipo === clearType);
 
-      // Cerrar overlay inmediatamente
-      setIsClearing(false);
-      setShowClearConfirm(false);
-      setClearType('ALL');
-
-      // Eliminar en batch en segundo plano
       const BATCH_SIZE = 400;
-      const commitPromises = [];
       for (let k = 0; k < tasksToDelete.length; k += BATCH_SIZE) {
         const chunk = tasksToDelete.slice(k, k + BATCH_SIZE);
         const batch = writeBatch(db);
         chunk.forEach(task => {
           batch.delete(doc(db, 'artifacts', appId, 'public', 'data', 'tareas', task.id));
         });
-        commitPromises.push(batch.commit());
+        await batch.commit();
       }
-      Promise.all(commitPromises).catch(err => console.error('Error limpiando BD:', err));
+
+      console.log(`Base de datos limpiada: ${tasksToDelete.length} tareas eliminadas.`);
     } catch (error) {
       console.error('Error al limpiar la base de datos:', error);
+      alert("Error al limpiar los datos. Por favor, intenta de nuevo.");
+    } finally {
       setIsClearing(false);
+      setShowClearConfirm(false);
+      setClearType('ALL');
     }
   };
 
@@ -1054,14 +1052,15 @@ function TecnicoDashboard({ tasks, onUpdateTask, onLogout, movilPasswords, movil
 
     if (!window.imageCompression) {
       const scriptCompression = document.createElement('script');
-      scriptCompression.src = "https://cdn.jsdelivr.net/npm/browser-image-compression@2.0.2/dist/browser-image-compression.js";
+      scriptCompression.src = "/lib/browser-image-compression/browser-image-compression.js";
       document.head.appendChild(scriptCompression);
     }
 
     const initScanner = () => {
-      if (window.Html5QrcodeScanner && scanningField) {
+      const Html5Scanner = window.Html5QrcodeScanner || (window.__Html5QrcodeLibrary__ && window.__Html5QrcodeLibrary__.Html5QrcodeScanner);
+      if (Html5Scanner && scanningField) {
         document.getElementById('qr-reader').innerHTML = '';
-        scanner = new window.Html5QrcodeScanner(
+        scanner = new Html5Scanner(
           "qr-reader",
           { fps: 10, qrbox: { width: 250, height: 150 } },
           false
@@ -1078,9 +1077,10 @@ function TecnicoDashboard({ tasks, onUpdateTask, onLogout, movilPasswords, movil
     };
 
     if (scanningField) {
-      if (!window.Html5QrcodeScanner) {
+      const Html5Scanner = window.Html5QrcodeScanner || (window.__Html5QrcodeLibrary__ && window.__Html5QrcodeLibrary__.Html5QrcodeScanner);
+      if (!Html5Scanner) {
         const script = document.createElement('script');
-        script.src = "https://unpkg.com/html5-qrcode";
+        script.src = "/lib/html5-qrcode/html5-qrcode.min.js";
         script.onload = initScanner;
         document.body.appendChild(script);
       } else {
@@ -1109,6 +1109,7 @@ function TecnicoDashboard({ tasks, onUpdateTask, onLogout, movilPasswords, movil
           maxSizeMB: 0.4,
           maxWidthOrHeight: 1280,
           useWebWorker: true,
+          libURL: '/lib/browser-image-compression/browser-image-compression.js'
         };
         const compressedBlob = await window.imageCompression(file, options);
         fileToShare = new File([compressedBlob], file.name, { type: file.type });
@@ -1252,10 +1253,10 @@ function TecnicoDashboard({ tasks, onUpdateTask, onLogout, movilPasswords, movil
       generateRealPDF();
     } else {
       const script = document.createElement('script');
-      script.src = 'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js';
+      script.src = '/lib/jspdf/jspdf.umd.min.js';
       script.onload = () => {
         const scriptTable = document.createElement('script');
-        scriptTable.src = 'https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.31/jspdf.plugin.autotable.min.js';
+        scriptTable.src = '/lib/jspdf/jspdf.plugin.autotable.min.js';
         scriptTable.onload = () => { generateRealPDF(); };
         document.body.appendChild(scriptTable);
       };
@@ -2201,7 +2202,8 @@ export default function App() {
     try {
       await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'tareas', id), updates);
     } catch (error) {
-      console.error("Update Error:", error);
+      console.error(`Error actualizando tarea ${id}:`, error);
+      // Opcional: alert("No se pudo guardar el cambio en el servidor. Revisa tu conexión.");
     }
   }, [user]);
 
@@ -2226,8 +2228,10 @@ export default function App() {
         });
         await batch.commit();
       }
+      console.log(`Actualización masiva completada: ${tasksToUpdate.length} tareas.`);
     } catch (error) {
-      console.error("Batch Update Error:", error);
+      console.error("Error en actualización masiva:", error);
+      alert("Hubo un problema al asignar algunas tareas. Por favor, intenta de nuevo.");
     }
   }, [user]);
 
