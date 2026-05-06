@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useRef } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import {
   MapPin, Calendar, AlertCircle, Truck, Filter, Map as MapIcon,
   Clock, User, Hash, CheckCircle, Download, Cloud, CloudOff,
@@ -9,7 +9,7 @@ import {
 } from 'lucide-react';
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
-import { getFirestore, collection, doc, onSnapshot, setDoc, updateDoc, deleteDoc } from 'firebase/firestore';
+import { getFirestore, collection, doc, onSnapshot, setDoc, updateDoc, deleteDoc, writeBatch } from 'firebase/firestore';
 import { jsPDF } from 'jspdf';
 
 // --- 1. CONFIGURACIÓN FIREBASE ---
@@ -248,6 +248,8 @@ function AdminDashboard({ tasks, onUpdateTask, syncStatus, onLogout, isTimeTrack
   const [clearType, setClearType] = useState('ALL');
   const [isClearing, setIsClearing] = useState(false);
   const [isExportingPDF, setIsExportingPDF] = useState(false);
+  const [showExportModal, setShowExportModal] = useState(false);
+  const [exportMovilFilter, setExportMovilFilter] = useState('TODOS');
 
   const allMoviles = ['SIN ASIGNAR', ...movilesList];
 
@@ -258,14 +260,22 @@ function AdminDashboard({ tasks, onUpdateTask, syncStatus, onLogout, isTimeTrack
 
   const fileInputRef = useRef(null);
 
+  // Refs para evitar re-suscripciones innecesarias al event listener del mapa
+  const onUpdateTaskRef = useRef(onUpdateTask);
+  const movilesListRef = useRef(movilesList);
+  useEffect(() => {
+    onUpdateTaskRef.current = onUpdateTask;
+    movilesListRef.current = movilesList;
+  });
+
   useEffect(() => {
     const handleMessage = (event) => {
       if (event.data) {
         if (event.data.type === 'ASSIGN_TASK') {
-          onUpdateTask(event.data.taskId, 'movil', event.data.movil);
+          onUpdateTaskRef.current(event.data.taskId, 'movil', event.data.movil);
         } else if (event.data.type === 'BULK_SELECT_TASKS') {
           setBulkSelectedTasks(event.data.taskIds);
-          setBulkAssignMovil(movilesList.length > 0 ? movilesList[0] : 'SIN ASIGNAR');
+          setBulkAssignMovil(movilesListRef.current.length > 0 ? movilesListRef.current[0] : 'SIN ASIGNAR');
         } else if (event.data.type === 'BULK_SELECT_EMPTY') {
           setToastMsg('El área dibujada no contiene ninguna tarea visible.');
           setTimeout(() => setToastMsg(''), 3000);
@@ -274,7 +284,7 @@ function AdminDashboard({ tasks, onUpdateTask, syncStatus, onLogout, isTimeTrack
     };
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [onUpdateTask, movilesList]);
+  }, []); // Sin dependencias: el listener se registra una sola vez
 
   const filteredAndSortedTasks = useMemo(() => {
     let result = [...tasks];
@@ -302,9 +312,10 @@ function AdminDashboard({ tasks, onUpdateTask, syncStatus, onLogout, isTimeTrack
     return result;
   }, [tasks, filterMovil, filterTipo, sortOrder]);
 
-  const handleExportPDF = () => {
-    if (tasks.length === 0) {
-      alert("No hay tareas para exportar.");
+  const handleExportPDF = (movilFilter) => {
+    const tasksToExport = movilFilter === 'TODOS' ? tasks : tasks.filter(t => t.movil === movilFilter);
+    if (tasksToExport.length === 0) {
+      alert("No hay tareas para exportar con ese filtro.");
       return;
     }
 
@@ -314,14 +325,19 @@ function AdminDashboard({ tasks, onUpdateTask, syncStatus, onLogout, isTimeTrack
       const { jsPDF } = window.jspdf;
       const doc = new jsPDF('landscape');
 
+      const titulo = movilFilter === 'TODOS'
+        ? 'Reporte General de Tareas y Flota'
+        : `Reporte de Tareas - ${movilFilter}`;
+
       doc.setFontSize(22);
       doc.setTextColor(30, 41, 59);
-      doc.text("Reporte General de Tareas y Flota", 14, 22);
+      doc.text(titulo, 14, 22);
 
       doc.setFontSize(11);
       doc.setTextColor(100, 116, 139);
       doc.text(`Fecha de emisión: ${new Date().toLocaleDateString('es-AR')}`, 14, 32);
-      doc.text(`Total de tareas registradas: ${tasks.length}`, 14, 38);
+      doc.text(`Total de tareas: ${tasksToExport.length}`, 14, 38);
+      if (movilFilter !== 'TODOS') doc.text(`Móvil: ${movilFilter}`, 14, 44);
 
       const formatDuration = (start, end) => {
         if (!start || !end) return '-';
@@ -338,7 +354,7 @@ function AdminDashboard({ tasks, onUpdateTask, syncStatus, onLogout, isTimeTrack
         ? ["Móvil Asignado", "N° Abonado", "Cliente", "Tipo Tarea", "Estado", "Tiempo", "Dirección"]
         : ["Móvil Asignado", "N° Abonado", "Cliente", "Tipo Tarea", "Estado", "Dirección"];
 
-      const sortedTasks = [...tasks].sort((a, b) => {
+      const sortedTasks = [...tasksToExport].sort((a, b) => {
         if (a.movil !== b.movil) return a.movil.localeCompare(b.movil);
         if (a.tipo !== b.tipo) return a.tipo.localeCompare(b.tipo);
         return a.estado.localeCompare(b.estado);
@@ -389,13 +405,11 @@ function AdminDashboard({ tasks, onUpdateTask, syncStatus, onLogout, isTimeTrack
       doc.setTextColor(148, 163, 184);
       doc.text(`Centro Operativo Alta Gracia - Generado por Sistema Gestor de Tareas`, 14, doc.internal.pageSize.height - 10);
 
-      const fileName = `Reporte_General_${new Date().toLocaleDateString('es-AR').replace(/\//g, '-')}.pdf`;
+      const safeMovil = movilFilter === 'TODOS' ? 'General' : movilFilter.replace(/\s+/g, '_');
+      const fileName = `Reporte_${safeMovil}_${new Date().toLocaleDateString('es-AR').replace(/\//g, '-')}.pdf`;
       doc.save(fileName);
 
-      // Guardar formulario
-      onSaveForm('REPORTE GENERAL', 'Coordinador', {
-        totalTareas: tasks.length
-      });
+      onSaveForm('REPORTE GENERAL', 'Coordinador', { totalTareas: tasksToExport.length });
 
       setIsExportingPDF(false);
     };
@@ -456,6 +470,8 @@ function AdminDashboard({ tasks, onUpdateTask, syncStatus, onLogout, isTimeTrack
 
         const rowRegex = new RegExp(`${separador}(?=(?:(?:[^"]*"){2})*[^"]*$)`);
 
+        // Acumular todas las tareas válidas del CSV en memoria
+        const tasksToImport = [];
         for (let j = 1; j < lines.length; j++) {
           if (!lines[j].trim()) continue;
           const values = lines[j].split(rowRegex).map(v => v.replace(/^"|"$/g, '').trim());
@@ -478,14 +494,7 @@ function AdminDashboard({ tasks, onUpdateTask, syncStatus, onLogout, isTimeTrack
           const latParsed = parseFloat(latStr);
           const lngParsed = parseFloat(lngStr);
 
-          const rawData = {};
-          headers.forEach((h, index) => {
-            if (values[index] && values[index].trim() !== '') {
-              rawData[h] = values[index];
-            }
-          });
-
-          const task = {
+          tasksToImport.push({
             id: values[idx.id],
             nroCliente: values[idx.nroCliente] || '',
             tipo: tipoFormateado,
@@ -502,21 +511,36 @@ function AdminDashboard({ tasks, onUpdateTask, syncStatus, onLogout, isTimeTrack
             telefono: idx.telefono !== -1 ? values[idx.telefono] || '' : '',
             demora: idx.demora !== -1 ? parseInt(values[idx.demora]) || 0 : 0,
             reagendos: idx.reagendos !== -1 ? parseInt(values[idx.reagendos]) || 0 : 0,
-            movil: (idx.movil_elegido !== -1 && values[idx.movil_elegido]) ? values[idx.movil_elegido] : 'SIN ASIGNAR',
-            rawData: rawData
-          };
-
-          await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'tareas', task.id), task);
+            movil: (idx.movil_elegido !== -1 && values[idx.movil_elegido]) ? values[idx.movil_elegido] : 'SIN ASIGNAR'
+          });
         }
+
+        // Preparar commits en paralelo (sin bloquear el overlay)
+        const BATCH_SIZE = 400;
+        const commitPromises = [];
+        for (let k = 0; k < tasksToImport.length; k += BATCH_SIZE) {
+          const chunk = tasksToImport.slice(k, k + BATCH_SIZE);
+          const batch = writeBatch(db);
+          chunk.forEach(task => {
+            batch.set(doc(db, 'artifacts', appId, 'public', 'data', 'tareas', task.id), task);
+          });
+          commitPromises.push(batch.commit());
+        }
+        // Cerrar overlay inmediatamente — datos aparecen via onSnapshot
+        setIsImporting(false);
+        if (fileInputRef.current) fileInputRef.current.value = '';
+        // Esperar commits en segundo plano
+        Promise.all(commitPromises).catch(err => console.error('Error batch import:', err));
+        return; // salir del try sin pasar por finally
       }
     } catch (err) {
       console.error("Error importando:", err);
       alert("Hubo un error procesando el archivo CSV.");
-    } finally {
       setIsImporting(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
   };
+
 
   const handleClearDatabase = async () => {
     setIsClearing(true);
@@ -525,14 +549,25 @@ function AdminDashboard({ tasks, onUpdateTask, syncStatus, onLogout, isTimeTrack
         ? tasks
         : tasks.filter(t => t.tipo === clearType);
 
-      for (const task of tasksToDelete) {
-        await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'tareas', task.id));
-      }
+      // Cerrar overlay inmediatamente
+      setIsClearing(false);
       setShowClearConfirm(false);
       setClearType('ALL');
+
+      // Eliminar en batch en segundo plano
+      const BATCH_SIZE = 400;
+      const commitPromises = [];
+      for (let k = 0; k < tasksToDelete.length; k += BATCH_SIZE) {
+        const chunk = tasksToDelete.slice(k, k + BATCH_SIZE);
+        const batch = writeBatch(db);
+        chunk.forEach(task => {
+          batch.delete(doc(db, 'artifacts', appId, 'public', 'data', 'tareas', task.id));
+        });
+        commitPromises.push(batch.commit());
+      }
+      Promise.all(commitPromises).catch(err => console.error('Error limpiando BD:', err));
     } catch (error) {
-      console.error("Error al limpiar la base de datos:", error);
-    } finally {
+      console.error('Error al limpiar la base de datos:', error);
       setIsClearing(false);
     }
   };
@@ -647,11 +682,16 @@ function AdminDashboard({ tasks, onUpdateTask, syncStatus, onLogout, isTimeTrack
                 Cancelar
               </button>
               <button
-                onClick={async () => {
-                  await Promise.all(bulkSelectedTasks.map(id => onUpdateTask(id, 'movil', bulkAssignMovil)));
+                onClick={() => {
+                  const tasksToAssign = [...bulkSelectedTasks];
+                  const movilTarget = bulkAssignMovil || (movilesList.length > 0 ? movilesList[0] : 'SIN ASIGNAR');
+                  const count = tasksToAssign.length;
+                  // Cerrar modal INMEDIATAMENTE
                   setBulkSelectedTasks([]);
-                  setToastMsg(`¡${bulkSelectedTasks.length} tareas asignadas con éxito!`);
+                  setToastMsg(`¡${count} tareas asignadas con éxito!`);
                   setTimeout(() => setToastMsg(''), 3000);
+                  // Asignar en segundo plano (sin await)
+                  tasksToAssign.forEach(id => onUpdateTaskRef.current(id, 'movil', movilTarget));
                 }}
                 className="flex-1 bg-indigo-600 hover:bg-indigo-700 text-white py-3 rounded-xl font-bold transition-colors shadow-md"
               >
@@ -670,6 +710,41 @@ function AdminDashboard({ tasks, onUpdateTask, syncStatus, onLogout, isTimeTrack
         </div>
       )}
 
+      {/* Modal de selección de móvil para exportar PDF */}
+      {showExportModal && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex flex-col items-center justify-center p-4">
+          <div className="bg-white rounded-2xl p-6 w-full max-w-sm shadow-xl text-center animate-in zoom-in-95">
+            <Download className="w-12 h-12 text-indigo-500 mx-auto mb-4" />
+            <h3 className="text-lg font-bold text-slate-800 mb-2">Exportar PDF</h3>
+            <p className="text-sm text-slate-500 mb-4">Selecciona qué móvil incluir en el reporte.</p>
+            <select
+              value={exportMovilFilter}
+              onChange={(e) => setExportMovilFilter(e.target.value)}
+              className="w-full mb-6 p-3 border border-slate-300 rounded-xl text-sm font-bold text-slate-700 outline-none focus:ring-2 focus:ring-indigo-500 text-center"
+            >
+              <option value="TODOS">Todos los móviles</option>
+              {movilesList.map(m => <option key={m} value={m}>{m}</option>)}
+            </select>
+            <div className="flex gap-3">
+              <button
+                onClick={() => { setShowExportModal(false); setExportMovilFilter('TODOS'); }}
+                className="flex-1 bg-slate-200 hover:bg-slate-300 text-slate-700 py-2.5 rounded-xl font-bold transition-colors"
+              >Cancelar</button>
+              <button
+                onClick={() => {
+                  setShowExportModal(false);
+                  handleExportPDF(exportMovilFilter);
+                  setExportMovilFilter('TODOS');
+                }}
+                disabled={isExportingPDF}
+                className="flex-1 bg-indigo-600 hover:bg-indigo-700 text-white py-2.5 rounded-xl font-bold transition-colors shadow-md"
+              >
+                {isExportingPDF ? 'Generando...' : 'Exportar'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {showClearConfirm && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex flex-col items-center justify-center p-4">
           <div className="bg-white rounded-2xl p-6 w-full max-w-sm shadow-xl text-center animate-in zoom-in-95">
@@ -698,6 +773,7 @@ function AdminDashboard({ tasks, onUpdateTask, syncStatus, onLogout, isTimeTrack
         </div>
       )}
 
+
       <header className="bg-[#94288f] text-white shadow-md sticky top-0 z-20">
         <div className="max-w-7xl mx-auto px-4 py-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row justify-between items-center gap-4">
           <div className="flex items-center gap-3">
@@ -712,7 +788,7 @@ function AdminDashboard({ tasks, onUpdateTask, syncStatus, onLogout, isTimeTrack
             <button onClick={() => fileInputRef.current.click()} className="bg-emerald-600 hover:bg-emerald-500 text-white px-3 py-2 rounded-lg flex items-center gap-2 border border-emerald-400 transition-colors shadow-sm" title="Subir tus propios archivos CSV">
               <Upload className="w-4 h-4" /> <span className="hidden sm:inline">Cargar CSV</span>
             </button>
-            <button onClick={handleExportPDF} disabled={isExportingPDF} className={`px-3 py-2 rounded-lg flex items-center gap-2 border transition-colors shadow-sm ${isExportingPDF ? 'bg-indigo-400 border-indigo-300 text-indigo-100 cursor-not-allowed' : 'bg-indigo-600 hover:bg-indigo-500 text-white border-indigo-400'}`}>
+            <button onClick={() => setShowExportModal(true)} disabled={isExportingPDF} className={`px-3 py-2 rounded-lg flex items-center gap-2 border transition-colors shadow-sm ${isExportingPDF ? 'bg-indigo-400 border-indigo-300 text-indigo-100 cursor-not-allowed' : 'bg-indigo-600 hover:bg-indigo-500 text-white border-indigo-400'}`}>
               {isExportingPDF ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
               <span className="hidden sm:inline">{isExportingPDF ? 'Generando...' : 'Exportar PDF'}</span>
             </button>
@@ -1930,7 +2006,13 @@ export default function App() {
   const [syncStatus, setSyncStatus] = useState('Conectando...');
 
   const [appRole, setAppRole] = useState(() => {
-    try { return localStorage.getItem('appRole') || null; } catch (e) { return null; }
+    try {
+      const stored = localStorage.getItem('appRole');
+      // Solo aceptar valores válidos para evitar pantalla en blanco
+      if (stored === 'ADMIN' || stored === 'TECNICO') return stored;
+      if (stored) localStorage.removeItem('appRole'); // limpiar valor inválido
+      return null;
+    } catch (e) { return null; }
   });
 
   const handleSetRole = (role) => {
@@ -2028,9 +2110,13 @@ export default function App() {
     initAuth();
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
       setUser(currentUser);
-      if (!currentUser) setLoading(false);
+      // Salir del spinner inmediatamente cuando Firebase Auth resuelve
+      // Los datos de Firestore cargan en background via onSnapshot
+      setLoading(false);
     });
-    return () => unsubscribe();
+    // Failsafe: si Firebase no responde en 15s, salir del estado de carga
+    const timeout = setTimeout(() => setLoading(false), 15000);
+    return () => { unsubscribe(); clearTimeout(timeout); };
   }, []);
 
   useEffect(() => {
@@ -2105,7 +2191,7 @@ export default function App() {
     }
   };
 
-  const handleUpdateTask = async (id, fieldOrUpdates, value) => {
+  const handleUpdateTask = useCallback(async (id, fieldOrUpdates, value) => {
     if (!user) return;
     let updates = {};
     if (typeof fieldOrUpdates === 'object') updates = fieldOrUpdates;
@@ -2117,7 +2203,33 @@ export default function App() {
     } catch (error) {
       console.error("Update Error:", error);
     }
-  };
+  }, [user]);
+
+  // Actualización masiva de móvil usando writeBatch (evita N escrituras individuales)
+  const handleBulkUpdateMovil = useCallback(async (tasksToUpdate, newMovilValue) => {
+    if (!user || tasksToUpdate.length === 0) return;
+
+    // Actualización optimista local
+    setTasks(prev => prev.map(t =>
+      tasksToUpdate.some(tu => tu.id === t.id) ? { ...t, movil: newMovilValue } : t
+    ));
+
+    // Firestore admite máx. 500 operaciones por batch
+    const BATCH_SIZE = 400;
+    try {
+      for (let i = 0; i < tasksToUpdate.length; i += BATCH_SIZE) {
+        const chunk = tasksToUpdate.slice(i, i + BATCH_SIZE);
+        const batch = writeBatch(db);
+        chunk.forEach(t => {
+          const taskRef = doc(db, 'artifacts', appId, 'public', 'data', 'tareas', t.id);
+          batch.update(taskRef, { movil: newMovilValue });
+        });
+        await batch.commit();
+      }
+    } catch (error) {
+      console.error("Batch Update Error:", error);
+    }
+  }, [user]);
 
   if (loading) return (
     <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50">
@@ -2376,9 +2488,7 @@ export default function App() {
                               setMovilManageError('');
                               saveConfigToFirebase({ moviles: updatedMoviles, passwords: updatedPasswords });
 
-                              tasks.forEach(t => {
-                                if (t.movil === m) handleUpdateTask(t.id, 'movil', newName);
-                              });
+                              handleBulkUpdateMovil(tasks.filter(t => t.movil === m), newName);
                             }
                           }}
                           className="flex-1 p-1.5 text-sm border rounded font-bold text-slate-700 focus:ring-2 focus:ring-indigo-500 outline-none"
@@ -2406,10 +2516,8 @@ export default function App() {
                             setMovilManageError('');
                             saveConfigToFirebase({ moviles: updatedMoviles, passwords: updatedPasswords });
 
-                            // Reasignar tareas con el viejo nombre
-                            tasks.forEach(t => {
-                              if (t.movil === m) handleUpdateTask(t.id, 'movil', newName);
-                            });
+                            // Reasignar tareas con el viejo nombre usando batch
+                            handleBulkUpdateMovil(tasks.filter(t => t.movil === m), newName);
                           }} className="p-1.5 text-emerald-600 hover:bg-emerald-50 rounded transition-colors border-2 border-black"><CheckCircle className="w-4 h-4" /></button>
                           <button onClick={() => { setEditingMovil(null); setMovilManageError(''); }} className="p-1.5 text-slate-400 hover:bg-slate-100 rounded transition-colors border-2 border-black"><X className="w-4 h-4" /></button>
                         </>
@@ -2439,9 +2547,7 @@ export default function App() {
                         setDeleteConfirmMovil(null);
                         saveConfigToFirebase({ moviles: updatedMoviles, passwords: updatedPasswords });
 
-                        tasks.forEach(t => {
-                          if (t.movil === deleteConfirmMovil) handleUpdateTask(t.id, 'movil', 'SIN ASIGNAR');
-                        });
+                        handleBulkUpdateMovil(tasks.filter(t => t.movil === deleteConfirmMovil), 'SIN ASIGNAR');
                       }} className="px-3 py-1.5 bg-red-600 text-white rounded-md font-bold text-xs hover:bg-red-700 transition-colors shadow-sm border-2 border-black">Sí, Eliminar</button>
                     </div>
                   </div>
@@ -2748,5 +2854,7 @@ export default function App() {
 
   if (appRole === 'ADMIN') return <AdminDashboard tasks={tasks} onUpdateTask={handleUpdateTask} syncStatus={syncStatus} onLogout={() => handleSetRole(null)} isTimeTrackingEnabled={isTimeTrackingEnabled} movilesList={movilesList} adminTitle={adminTitle} onSaveForm={handleSaveFormulario} />;
   if (appRole === 'TECNICO') return <TecnicoDashboard tasks={tasks} onUpdateTask={handleUpdateTask} onLogout={() => handleSetRole(null)} movilPasswords={movilPasswords} movilesList={movilesList} resolucionOpciones={resolucionOpciones} onSaveForm={handleSaveFormulario} />;
+  // Fallback: si appRole tiene un valor inesperado, resetear al login
+  handleSetRole(null);
   return null;
 }
